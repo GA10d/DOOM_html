@@ -1,0 +1,5 @@
+js_print
+js_draw
+js_time
+js_save
+js_exit

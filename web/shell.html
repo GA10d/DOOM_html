@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DOOM</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#bbb;font:14px monospace;overflow:hidden}
+canvas{position:fixed;inset:0;margin:auto;width:min(100vw,133.33vh);height:min(75vw,100vh);image-rendering:pixelated}
+#m{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;white-space:pre-line;line-height:1.6;cursor:pointer}
+</style></head><body>
+<canvas id="c" width="320" height="200"></canvas><div id="m">loading…</div><input id="f" type="file" multiple hidden>
+<script>
+// Build-time payloads: deflate-raw + base64.
+const WASM = "%WASM%", WAD = "%WAD%";
+
+const $ = id => document.getElementById(id), msg = $('m'), cv = $('c'), g = cv.getContext('2d');
+const say = t => { msg.textContent = t; msg.style.display = t ? '' : 'none' };
+const inflate = async s => {
+  const b = atob(s), u = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+  return new Uint8Array(await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+};
+
+// WAD cache in IndexedDB (key "w": [[name, bytes], ...])
+const db = (mode, op) => new Promise(res => {
+  try {
+    const o = indexedDB.open('doom', 1);
+    o.onupgradeneeded = () => o.result.createObjectStore('f');
+    o.onsuccess = () => { const t = o.result.transaction('f', mode), r = op(t.objectStore('f')); t.oncomplete = () => res(r.result); t.onerror = () => res() };
+    o.onerror = () => res();
+  } catch (e) { res() }
+});
+
+// Name a WAD by its lumps so the engine picks the right game mode.
+const wadName = (u, i) => {
+  const d = new DataView(u.buffer, u.byteOffset), n = d.getInt32(4, 1), o = d.getInt32(8, 1), s = new Set;
+  if (u[0] == 80) return 'pwad' + i + '.wad';
+  for (let k = 0; k < n; k++) s.add(String.fromCharCode(...u.subarray(o + k * 16 + 8, o + k * 16 + 16)).replace(/\0.*/, '').toUpperCase());
+  return s.has('MAP01') ? 'doom2.wad' : s.has('E4M1') ? 'doomu.wad' : s.has('E2M1') ? 'doom.wad' : 'doom1.wad';
+};
+
+// Doom key codes from KeyboardEvent.code
+const K = {ArrowLeft:172,ArrowUp:173,ArrowRight:174,ArrowDown:175,Escape:27,Enter:13,NumpadEnter:13,Tab:9,Backspace:127,Pause:255,
+  ShiftLeft:182,ShiftRight:182,ControlLeft:157,ControlRight:157,AltLeft:184,AltRight:184,Space:32,Minus:45,Equal:61,
+  NumpadSubtract:45,NumpadAdd:61,Comma:44,Period:46,Slash:47,Semicolon:59,Quote:39,BracketLeft:91,BracketRight:93,Backslash:92,Backquote:96};
+const key = c => { let k = K[c], m; if (k == null && (m = /^(Key|Digit)(.)$/.exec(c))) k = m[2].toLowerCase().charCodeAt(0);
+  else if (k == null && (m = /^F(\d+)$/.exec(c))) k = +m[1] < 11 ? 186 + +m[1] : 204 + +m[1]; return k };
+
+let ex, mem, log = [], running = 0, ac;
+const u8 = () => new Uint8Array(mem.buffer);
+const str = (p, n) => { let s = ''; for (let i = 0; i < n; i += 8192) s += String.fromCharCode(...u8().subarray(p + i, p + Math.min(n, i + 8192))); return s };
+const cstr = p => { const m = u8(); let e = p; while (m[e]) e++; return str(p, e - p) };
+const put = (bytes) => { const p = ex.doom_alloc(bytes.length + 1); u8().set(bytes, p); u8()[p + bytes.length] = 0; return p };
+const putstr = s => put(Uint8Array.from(s, c => c.charCodeAt(0)));
+
+const env = {
+  js_print: (p, n) => { const s = str(p, n); console.log(s); log.push(s); log.length > 8 && log.shift() },
+  js_time: () => performance.now(),
+  js_draw: p => g.putImageData(new ImageData(new Uint8ClampedArray(mem.buffer, p, 256000), 320, 200), 0, 0),
+  js_save: (n, p, len) => { n = cstr(n); if (/\.(dsg|doomrc)$/.test(n)) try { localStorage['doom/' + n] = str(p, len) } catch (e) {} },
+  js_exit: c => { running = 0; document.exitPointerLock();
+    say(c ? log.filter(l => /Error/.test(l)).pop() || log.pop() : 'Thanks for playing.'); msg.onclick = () => location.reload() }
+};
+
+const crash = e => { if (running) log.push('Error: ' + e.message), env.js_exit(1) };
+
+function audio() {
+  if (ac) return ac.resume();
+  ac = new AudioContext;
+  const sp = ac.createScriptProcessor(2048, 0, 2);
+  sp.onaudioprocess = e => { if (!running) return; const b = e.outputBuffer, n = b.length, p = ex.snd_mix(n, ac.sampleRate);
+    b.getChannelData(0).set(new Float32Array(mem.buffer, p, n)); b.getChannelData(1).set(new Float32Array(mem.buffer, p + 4 * n, n)) };
+  sp.connect(ac.destination);
+}
+
+async function start(wads) {
+  say('');
+  ex = (await WebAssembly.instantiate(await inflate(WASM), {env})).instance.exports;
+  mem = ex.memory;
+  let args = decodeURIComponent(location.search.slice(1)).replace(/[&+=]/g, ' '), pw = '';
+  wads.forEach(([n, d], i) => { n = wadName(d, i); n[0] == 'p' && (pw += ' ' + n); ex.vfs_add(putstr(n), put(d), d.length) });
+  for (const k in localStorage) k.startsWith('doom/') && ex.vfs_add(putstr(k.slice(5)), putstr(localStorage[k]), localStorage[k].length);
+  if (pw) args += ' -file' + pw;
+  running = 1;
+  try { ex.doom_start(putstr(args)) } catch (e) { return crash(e) }
+  const frame = () => { if (!running) return; try { ex.doom_frame() } catch (e) { return crash(e) } requestAnimationFrame(frame) };
+  requestAnimationFrame(frame);
+}
+
+async function files(list) {
+  const w = await Promise.all([...list].map(async f => [f.name, new Uint8Array(await f.arrayBuffer())]));
+  w.sort((a, b) => b[1][0] - a[1][0]);  // IWAD ("I"=73) before PWAD ("P"=80)
+  await db('readwrite', s => s.put(w, 'w'));
+  running || ex ? location.reload() : start(w);
+}
+
+onkeydown = onkeyup = e => {
+  const k = key(e.code), d = e.type == 'keydown';
+  audio();
+  if (k == null || !running || e.metaKey || (e.ctrlKey && k != 157)) return;
+  e.preventDefault();
+  ex.doom_key(d, k);
+};
+let mb = 0;
+const mouse = (e, dx) => { if (running && document.pointerLockElement == cv) ex.doom_mouse(dx * 4, mb = e.buttons) };
+cv.onmousedown = e => { audio(); document.pointerLockElement == cv ? mouse(e, 0) : cv.requestPointerLock() };
+onmouseup = e => mouse(e, 0);
+onmousemove = e => mouse(e, e.movementX);
+oncontextmenu = e => e.preventDefault();
+ondragover = e => e.preventDefault();
+ondrop = e => { e.preventDefault(); files(e.dataTransfer.files) };
+$('f').onchange = e => files(e.target.files);
+onpagehide = () => running && ex.doom_savecfg();
+document.onvisibilitychange = () => document.hidden && onpagehide();
+
+(async () => {
+  const w = WAD ? [['doom.wad', await inflate(WAD)]] : await db('readonly', s => s.get('w'));
+  if (w && w.length) return start(w);
+  say('DOOM\n\nDrop an IWAD here (doom1.wad, doom.wad, doom2.wad, freedoom…)\nor click to choose one. PWADs can be dropped along with it.\n\nWASD / arrows move · mouse or Ctrl fire · E / Space use · Shift run · Esc menu');
+  msg.onclick = () => $('f').click();
+})();
+</script></body></html>
